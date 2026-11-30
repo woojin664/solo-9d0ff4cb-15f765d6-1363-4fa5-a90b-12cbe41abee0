@@ -54,8 +54,27 @@ class Client:
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode())
 
-    def status(self) -> dict:
-        return self._request("GET", "/api/status")[1]
+    def status(self, full: bool = False) -> dict:
+        path = "/api/status" + ("?full=1" if full else "")
+        return self._request("GET", path)[1]
+
+    def stacks(self, episode_id: int, since: int = 0):
+        return self._request("GET", f"/api/episodes/{episode_id}/stacks?since={since}")
+
+    def check_compact_status_has_no_stack_bodies(self) -> None:
+        data = self.status()
+        assert "service_id" in data and len(data["service_id"]) == 32, data
+        for episode in data["episodes"]:
+            for stack in episode["stacks"]:
+                assert stack.get("text") is None, "轮询响应不应携带线程栈正文"
+                assert "text_available" in stack, "应保留是否有正文的标记"
+        full = self.status(full=True)
+        # The ?full=1 form keeps the original payload shape with bodies.
+        for episode in full["episodes"]:
+            for stack in episode["stacks"]:
+                if stack.get("error") is None:
+                    assert stack.get("text"), "全量状态必须保留线程栈正文"
+        return data["service_id"]
 
     def mode(self, mode: str) -> dict:
         code, payload = self._request("POST", "/api/sample/mode", {"mode": mode})
@@ -128,8 +147,10 @@ def scenario_a_fast_capture_restart(client: Client) -> None:
     closed = client.wait_closed(episode["id"], timeout=episode["collection_timeout"] + 8)
     client.check("取栈在时限内完成", not closed["timed_out"] and closed["collection_status"] == "done")
     client.check("未确认恢复 → 重启", closed["disposition"] == "restarted", closed["reason"])
-    stack = closed["stacks"][0]
-    client.check("取得真实线程栈", bool(stack["text"]) and "compress-" in stack["text"],
+    code, detail = client.stacks(closed["id"])
+    assert code == 200 and detail.get("ok"), detail
+    stack = detail["stacks"][0]
+    client.check("按需端点取得真实线程栈", bool(stack["text"]) and "compress-" in stack["text"],
                  f"{stack['thread_count']} 个线程")
     worker = client.wait_worker(exclude_pid=before_pid)
     client.check("进程号已变化", worker["pid"] != before_pid,
@@ -152,9 +173,15 @@ def scenario_b_recover_during_capture(client: Client) -> None:
     client.check("采集期间新探测成功 → 保留", closed["disposition"] == "kept", closed["reason"])
     status = client.status()
     client.check("进程号保持不变", status["worker"]["pid"] == before_pid, f"仍为 {before_pid}")
-    stack = closed["stacks"][0]
+    code, detail = client.stacks(closed["id"])
+    assert code == 200 and detail.get("ok"), detail
+    stack = detail["stacks"][0]
     client.check("线程栈来自原进程", stack["pid"] == before_pid and f"Process {before_pid}:" in (stack["text"] or ""))
     client.check("线程栈在时限内回报", stack["late"] is False)
+    # Incremental fetch: ?since=1 must return no further bodies for this episode.
+    code, tail = client.stacks(closed["id"], since=1)
+    client.check("?since=1 增量请求不重复返回已加载正文",
+                 code == 200 and tail["stack_count"] == 1 and tail["stacks"] == [])
 
 
 def scenario_c_capture_timeout(client: Client) -> None:
@@ -201,10 +228,12 @@ def scenario_d_late_stack(client: Client) -> None:
         deadline = time.monotonic() + 8
         late_stack = None
         while time.monotonic() < deadline and late_stack is None:
-            status = client.status()
-            again = episode_by_id(status, closed["id"])
+            again = episode_by_id(client.status(), closed["id"])
             if again and again["stacks"]:
-                late_stack = again["stacks"][0]
+                # Compact poll only signals availability; fetch the body on demand.
+                code, detail = client.stacks(closed["id"])
+                assert code == 200, detail
+                late_stack = detail["stacks"][0]
             time.sleep(0.2)
         client.check("迟到的线程栈仍被归档", late_stack is not None)
         if late_stack:
@@ -216,8 +245,12 @@ def scenario_d_late_stack(client: Client) -> None:
         again = episode_by_id(status, closed["id"])
         client.check("迟到回报未改变处置结果",
                      again["disposition"] == "restarted", again["disposition"])
+        code, tail = client.stacks(closed["id"], since=1)
+        client.check("?since=1 在只有一份栈时返回空增量",
+                     code == 200 and tail["stack_count"] == 1 and tail["stacks"] == [])
+        code, full = client.stacks(closed["id"])
         client.check("新进程名下没有旧栈",
-                     all(s["pid"] != new_pid for e in status["episodes"] for s in e["stacks"]))
+                     all(s["pid"] != new_pid for s in full["stacks"]))
     finally:
         client.delay(0.0)
         client.mode("ok")
@@ -254,6 +287,9 @@ def main() -> int:
     parser.add_argument("--only", default="")
     args = parser.parse_args()
     client = Client(args.base)
+    print("== 前置检查：轮询响应不带线程栈正文，?full=1 保留全量 ==")
+    service_id = client.check_compact_status_has_no_stack_bodies()
+    print(f"[PASS] 紧凑轮询 / 全量状态语义正确（service_id={service_id[:8]}…）")
     scenarios = {
         "A": scenario_a_fast_capture_restart,
         "B": scenario_b_recover_during_capture,

@@ -238,5 +238,114 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("pid=4242", ep.stacks[0]["text"] or "")
 
 
+class OnDemandStackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.config = ops.Config(worker_script="sample_worker.py")
+        self.ctl = ops.OpsController(self.config)
+        self.ep = ops.Episode(
+            id=1, generation=1, pid=4242, port=18080, cause="探测超时",
+            triggered_at=time.time(), triggered_mono=time.monotonic(),
+            deadline_at=time.time() + 1, deadline_mono=time.monotonic() + 1,
+            collection_timeout=1.0,
+        )
+        self.ep.stacks.append(
+            {"pid": 4242, "generation": 1, "text": "STACK-BODY-1", "error": None,
+             "late": False, "thread_count": 3, "captured_at": time.time(),
+             "reported_at": time.time(), "duration": 0.1}
+        )
+        self.ep.stacks.append(
+            {"pid": 4242, "generation": 1, "text": "STACK-BODY-2", "error": None,
+             "late": True, "thread_count": 3, "captured_at": time.time(),
+             "reported_at": time.time(), "duration": 0.1}
+        )
+        self.ctl._episodes.append(self.ep)
+
+    def test_compact_status_omits_stack_text_but_keeps_metadata(self) -> None:
+        compact = self.ctl.status(include_stack_text=False)
+        self.assertIn("service_id", compact)
+        stack = compact["episodes"][0]["stacks"][0]
+        self.assertIsNone(stack["text"])
+        self.assertTrue(stack["text_available"])
+        self.assertEqual(stack["thread_count"], 3)
+        # Dispositions and probe records stay untouched.
+        self.assertEqual(compact["episodes"][0]["disposition"], "collecting")
+
+    def test_full_status_preserves_stack_text(self) -> None:
+        # The pre-existing /api/status?full=1 payload keeps every body.
+        full = self.ctl.status(include_stack_text=True)
+        self.assertEqual(
+            [s["text"] for s in full["episodes"][0]["stacks"]],
+            ["STACK-BODY-1", "STACK-BODY-2"],
+        )
+        self.assertNotIn("text_available", full["episodes"][0]["stacks"][0])
+
+    def test_episode_stacks_returns_indexed_bodies(self) -> None:
+        payload = self.ctl.episode_stacks(1)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["service_id"], self.ctl.service_id)
+        self.assertEqual(payload["episode_id"], 1)
+        self.assertEqual(payload["stack_count"], 2)
+        self.assertEqual([s["index"] for s in payload["stacks"]], [0, 1])
+        self.assertEqual(payload["stacks"][1]["text"], "STACK-BODY-2")
+
+    def test_episode_stacks_since_fetches_only_new_bodies(self) -> None:
+        payload = self.ctl.episode_stacks(1, since=1)
+        self.assertEqual(payload["stack_count"], 2)
+        self.assertEqual(len(payload["stacks"]), 1)
+        self.assertEqual(payload["stacks"][0]["index"], 1)
+        self.assertEqual(payload["stacks"][0]["text"], "STACK-BODY-2")
+
+    def test_episode_stacks_unknown_returns_none(self) -> None:
+        self.assertIsNone(self.ctl.episode_stacks(999))
+
+    def test_service_id_changes_between_controller_instances(self) -> None:
+        other = ops.OpsController(self.config)
+        self.assertNotEqual(other.service_id, self.ctl.service_id)
+        self.assertEqual(len(self.ctl.service_id), 32)
+
+
+class HttpEndpointTests(unittest.TestCase):
+    def _app(self, ctl: ops.OpsController):
+        import app as app_module
+
+        app_module.controller = ctl
+        app_module.app.config["START_OPS"] = False
+        return app_module.app.test_client()
+
+    def test_status_compact_by_default_full_keeps_bodies(self) -> None:
+        config = ops.Config(worker_script="sample_worker.py")
+        ctl = ops.OpsController(config)
+        ep = ops.Episode(
+            id=1, generation=1, pid=4242, port=18080, cause="探测超时",
+            triggered_at=time.time(), triggered_mono=time.monotonic(),
+            deadline_at=time.time() + 1, deadline_mono=time.monotonic() + 1,
+            collection_timeout=1.0,
+        )
+        ep.stacks.append({"pid": 4242, "generation": 1, "text": "BODY",
+                          "error": None, "late": False, "thread_count": 1})
+        ctl._episodes.append(ep)
+        client = self._app(ctl)
+
+        compact = client.get("/api/status").get_json()
+        self.assertIsNone(compact["episodes"][0]["stacks"][0]["text"])
+        self.assertTrue(compact["episodes"][0]["stacks"][0]["text_available"])
+        self.assertEqual(compact["service_id"], ctl.service_id)
+
+        full = client.get("/api/status?full=1").get_json()
+        self.assertEqual(full["episodes"][0]["stacks"][0]["text"], "BODY")
+
+        detail = client.get("/api/episodes/1/stacks").get_json()
+        self.assertTrue(detail["ok"])
+        self.assertEqual(detail["stacks"][0]["text"], "BODY")
+        self.assertEqual(detail["stacks"][0]["index"], 0)
+
+        missing = client.get("/api/episodes/999/stacks")
+        self.assertEqual(missing.status_code, 404)
+        self.assertFalse(missing.get_json()["ok"])
+
+        bad_since = client.get("/api/episodes/1/stacks?since=-2")
+        self.assertEqual(bad_since.status_code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

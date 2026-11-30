@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -114,7 +115,21 @@ class Episode:
     stacks: list[dict[str, Any]] = field(default_factory=list)
     reported_event: threading.Event = field(default_factory=threading.Event)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_stack_text: bool = True) -> dict[str, Any]:
+        if include_stack_text:
+            stacks = list(self.stacks)
+        else:
+            # The 1/s poll carries dispositions/probes but never the (potentially
+            # long) stack bodies; those are fetched on demand via
+            # /api/episodes/<id>/stacks.
+            stacks = [
+                {
+                    **stack,
+                    "text": None,
+                    "text_available": bool(stack.get("text")),
+                }
+                for stack in self.stacks
+            ]
         return {
             "id": self.id,
             "generation": self.generation,
@@ -134,13 +149,17 @@ class Episode:
             "disposition": self.disposition,
             "reason": self.reason,
             "probes": list(self.probes),
-            "stacks": list(self.stacks),
+            "stacks": stacks,
         }
 
 
 class OpsController:
     def __init__(self, config: Config, *, autostart: bool = False) -> None:
         self.config = config
+        # A fresh id per process/supervisor instance: after a service restart
+        # episode ids start again at 1, so the page must not reuse a stack body
+        # cached for an older incarnation that happened to have the same id.
+        self.service_id = uuid.uuid4().hex
         self._lock = threading.RLock()
         self._start_lock = threading.Lock()
         self._spawn_lock = threading.Lock()
@@ -736,11 +755,15 @@ class OpsController:
             self._report_delay = float(seconds)
         return self._report_delay
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, include_stack_text: bool = True) -> dict[str, Any]:
         with self._lock:
             instance = self._instance
-            episodes = [episode.to_dict() for episode in self._episodes]
+            episodes = [
+                episode.to_dict(include_stack_text=include_stack_text)
+                for episode in self._episodes
+            ]
             return {
+                "service_id": self.service_id,
                 "phase": self._phase,
                 "generation": self._generation,
                 "worker": (
@@ -769,4 +792,40 @@ class OpsController:
                 },
                 "episodes": episodes,
                 "server_time": time.time(),
+            }
+
+    def find_episode(self, episode_id: int) -> Optional[Episode]:
+        with self._lock:
+            for episode in self._episodes:
+                if episode.id == episode_id:
+                    return episode
+            return None
+
+    def episode_stacks(self, episode_id: int, since: int = 0) -> Optional[dict[str, Any]]:
+        """On-demand stack bodies for one episode.
+
+        The 1/s status poll omits the (possibly large) ``text`` payloads; the
+        page fetches them only while an operator has an episode expanded, and
+        asks for just the stacks it does not already have via ``since``.
+        Returns ``None`` when the episode has rolled out of the ring buffer,
+        so the page can drop a response for an event it no longer shows.
+        """
+        episode = self.find_episode(episode_id)
+        if episode is None:
+            return None
+        with self._lock:
+            total = len(episode.stacks)
+            offset = max(0, min(since, total))
+            return {
+                "service_id": self.service_id,
+                "episode_id": episode.id,
+                "generation": episode.generation,
+                "pid": episode.pid,
+                "collection_status": episode.collection_status,
+                "timed_out": episode.timed_out,
+                "stack_count": total,
+                "stacks": [
+                    {**stack, "index": index}
+                    for index, stack in enumerate(episode.stacks[offset:], start=offset)
+                ],
             }

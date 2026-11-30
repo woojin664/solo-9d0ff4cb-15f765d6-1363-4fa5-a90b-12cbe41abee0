@@ -34,8 +34,31 @@ def index():
 
 @app.get("/api/status")
 def api_status():
-    # Keep the JSON compact: thread stacks can be long and the page polls 1/s.
-    response = jsonify(controller.status())
+    # The page polls once a second for dispositions and probe records.  By
+    # default the response omits stack bodies (text_available stays true so the
+    # UI knows a fetch is worthwhile); ?full=1 preserves the original payload
+    # with complete stack texts.
+    full = request.args.get("full", "").lower() in ("1", "true", "yes")
+    response = jsonify(controller.status(include_stack_text=full))
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/episodes/<int:episode_id>/stacks")
+def api_episode_stacks(episode_id: int):
+    raw_since = request.args.get("since", "0")
+    try:
+        since = int(raw_since)
+        if since < 0:
+            raise ValueError
+    except ValueError:
+        return jsonify({"ok": False, "error": "since 必须是非负整数"}), 400
+    payload = controller.episode_stacks(episode_id, since=since)
+    if payload is None:
+        # The episode rolled out of the in-memory ring buffer; the page treats
+        # this as "do not show anything" rather than an error.
+        return jsonify({"ok": False, "error": "事件不存在或已滚出列表"}), 404
+    response = jsonify({"ok": True, **payload})
     response.headers["Cache-Control"] = "no-store"
     return response
 

@@ -18,6 +18,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 COPY app.py ops_controller.py sample_worker.py /app/
 COPY templates /app/templates
+COPY static /app/static
 
 EXPOSE 8000
 
